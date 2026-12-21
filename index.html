@@ -5,11 +5,14 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#030714">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; worker-src blob:; img-src data:">
-<title>The Wishing Star · Merry Christmas</title>
+<title>Merry Christmas and Happy New Year</title>
 <meta name="robots" content="noindex, nofollow, noarchive">
 <meta name="description" content="Merry Christmas and a Happy New Year. A little starlight, just for you.">
-<meta property="og:title" content="The Wishing Star · Merry Christmas">
-<meta property="og:description" content="An interactive Christmas card. Tap for a little stardust and turn on the music.">
+<meta property="og:title" content="Merry Christmas and Happy New Year">
+<meta property="og:site_name" content="The Wishing Star">
+<meta property="og:description" content="A little starlight, just for you.">
+<meta name="twitter:title" content="Merry Christmas and Happy New Year">
+<meta name="application-name" content="The Wishing Star">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2307132d'/%3E%3Cpath fill='%23ffdf98' d='M32 2L36 24L50 14L40 28L61 32L40 36L50 50L36 40L32 62L28 40L14 50L24 36L3 32L24 28L14 14L28 24Z'/%3E%3C/svg%3E">
 <style>
   :root {color-scheme:dark;background:#030714;color:#ffefcb}
@@ -26,6 +29,12 @@
   svg {width:19px;height:19px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
   [aria-pressed="true"] .off,[aria-pressed="false"] .on {display:none}
   #pause .off,#pause .on {fill:currentColor;stroke-width:1}
+  #sound.waiting {width:auto;display:flex;gap:7px;padding:0 12px;border-radius:23px}
+  #sound.waiting::after {content:"Play music";font:14px Georgia,serif;white-space:nowrap}
+  nav:has(.waiting).quiet:not(:hover):not(:focus-within){opacity:.82}
+  @media(max-height:610px) and (max-aspect-ratio:3/2){
+    #sound.waiting::after{display:none}
+  }
   #fallback{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:contain;z-index:3;background:#030714;pointer-events:none;color:#ffefcb;font:italic 26px Georgia,serif;text-align:center}
   [hidden]{display:none!important}
   @media(max-aspect-ratio:11/10){
@@ -179,12 +188,15 @@ function makeScore() {
   return [L,R]
 }
 
-// One point per light. Additive exposure implemented by screen blending.
+// Fine sparks use points. Large light fields use pairs of triangles,
+// so the device point-size ceiling never crops a glow.
 // Browsers without WebGL fall back to the software exposure pass.
 function makeGPU(make){
   const surface=make(8,8);
   let gl=surface.getContext('webgl',{alpha:false,depth:false,stencil:false,antialias:false,premultipliedAlpha:false,powerPreference:'low-power'});
   if(!gl)return null;
+  const maxPoint=Math.min(128,Math.floor(gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)[1]));
+  if(maxPoint<4)return null;
   const prog=gl.createProgram();
   function shader(type,source){
     let shader=gl.createShader(type);
@@ -195,45 +207,71 @@ function makeGPU(make){
   if(!shader(gl.VERTEX_SHADER,`
     attribute vec3 pt;
     attribute vec3 color;
+    attribute vec2 corner;
     varying vec3 radiance;
-    varying vec2 extent;
+    varying vec2 local;
+    varying float extent;
     uniform vec4 frame;
-    uniform float limit;
+    uniform bool large;
     void main(){
       float s=pt.z*frame.z;
       float r=max(.46,s);
-      float q=min(limit,ceil(6.4*r));
+      float q=ceil(6.4*r);
       gl_Position=vec4(pt.x*frame.x, 1.-(pt.y+frame.w)*frame.y,0.,1.);
-      gl_PointSize=q;
-      extent=vec2(q/r,0.);
+      local=corner*3.2;
+      if(large)gl_Position.xy+=local*pt.z*frame.xy;
+      gl_PointSize=large?1.:q;
+      extent=q/r;
       radiance=color*(s*s/(r*r));
     }`)||!shader(gl.FRAGMENT_SHADER,`
+    #ifdef GL_FRAGMENT_PRECISION_HIGH
+    precision highp float;
+    #else
     precision mediump float;
+    #endif
     varying vec3 radiance;
-    varying vec2 extent;
+    varying vec2 local;
+    varying float extent;
+    uniform bool large;
     void main(){
-      vec2 v=(gl_PointCoord-.5)*extent.x;
-      float m=max(0.,exp(-.5*dot(v,v))-.00597);
+      vec2 v=local;
+      if(!large)v=(gl_PointCoord-.5)*extent;
+      float m=max(0.,exp(-.5*dot(v,v))-.00597603);
       gl_FragColor=vec4(1.-exp(-m*radiance),1.);
     }`))return null;
   gl.linkProgram(prog);
   if(!gl.getProgramParameter(prog,gl.LINK_STATUS))return null;
   const data=new Float32Array(6*230000),buf=gl.createBuffer();
-  let cursor=0;
+  let cursor=0,haloCursor=0,scale=1;
+  let halos=new Float32Array(48*512);
+  const corners=[-1,-1,1,-1,1,1,-1,-1,1,1,-1,1];
+  const pointAt=gl.getAttribLocation(prog,'pt'),colorAt=gl.getAttribLocation(prog,'color'),
+        cornerAt=gl.getAttribLocation(prog,'corner'),largeAt=gl.getUniformLocation(prog,'large');
   function resize(w,h,k,pad){
-    surface.width=w;surface.height=h;
+    surface.width=w;surface.height=h;scale=k;
     gl.viewport(0,0,w,h);gl.useProgram(prog);gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE_MINUS_DST_COLOR,gl.ONE);
     gl.uniform4f(gl.getUniformLocation(prog,'frame'),2*k/w,2*k/h,k,pad);
-    gl.uniform1f(gl.getUniformLocation(prog,'limit'),gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE)[1]);
     gl.bindBuffer(gl.ARRAY_BUFFER,buf);
-    for(let [name,offset] of [['pt',0],['color',12]]){
-      let at=gl.getAttribLocation(prog,name);
-      gl.enableVertexAttribArray(at);gl.vertexAttribPointer(at,3,gl.FLOAT,false,24,offset);
+    gl.enableVertexAttribArray(pointAt);gl.enableVertexAttribArray(colorAt);
+  }
+  function quad(x,y,r,R,G,B){
+    if(haloCursor+48>halos.length){
+      const more=new Float32Array(halos.length*2);more.set(halos);halos=more;
+    }
+    for(let j=0;j<12;j+=2){
+      const i=haloCursor;
+      halos[i]=x;halos[i+1]=y;halos[i+2]=r;
+      halos[i+3]=R;halos[i+4]=G;halos[i+5]=B;
+      halos[i+6]=corners[j];halos[i+7]=corners[j+1];
+      haloCursor+=8;
     }
   }
   function dot(x,y,r,c,a){
     if(a<.002)return;
+    if(r*scale*6.4>maxPoint-1){
+      quad(x,y,r,c[0]*a,c[1]*a,c[2]*a);return
+    }
     const i=cursor;
     data[i]=x;data[i+1]=y;data[i+2]=r;
     data[i+3]=c[0]*a;data[i+4]=c[1]*a;data[i+5]=c[2]*a;
@@ -241,8 +279,17 @@ function makeGPU(make){
   }
   function expose(){
     gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.uniform1i(largeAt,0);gl.disableVertexAttribArray(cornerAt);gl.vertexAttrib2f(cornerAt,0,0);
+    gl.vertexAttribPointer(pointAt,3,gl.FLOAT,false,24,0);gl.vertexAttribPointer(colorAt,3,gl.FLOAT,false,24,12);
     gl.bufferData(gl.ARRAY_BUFFER,data.subarray(0,cursor),gl.STREAM_DRAW);
     gl.drawArrays(gl.POINTS,0,Math.min(cursor,data.length)/6);cursor=0;
+    if(haloCursor){
+      gl.uniform1i(largeAt,1);gl.enableVertexAttribArray(cornerAt);
+      gl.vertexAttribPointer(pointAt,3,gl.FLOAT,false,32,0);gl.vertexAttribPointer(colorAt,3,gl.FLOAT,false,32,12);
+      gl.vertexAttribPointer(cornerAt,2,gl.FLOAT,false,32,24);
+      gl.bufferData(gl.ARRAY_BUFFER,halos.subarray(0,haloCursor),gl.STREAM_DRAW);
+      gl.drawArrays(gl.TRIANGLES,0,haloCursor/8);haloCursor=0;
+    }
     return surface;
   }
   return {dot,resize,expose,lost:()=>gl.isContextLost()}
@@ -745,17 +792,38 @@ function wake(){
 function state(b,on,title){
   b.title=title;b.setAttribute('aria-pressed',String(on));b.setAttribute('aria-label',title)
 }
-let ac=null,score=null,buffer=null,voice=null,music=false,worker=null;
+let ac=null,score=null,buffer=null,voice=null,music=true,worker=null;
 const Audio=window.AudioContext||window.webkitAudioContext;
 if(!Audio)sound.hidden=true;
+function audioStatus(){
+  const active=!!(music&&ac&&ac.state==='running');
+  state(sound,active,active?'Mute music':'Play music');
+  sound.classList.toggle('waiting',!active&&music&&!paused);
+}
 function synch(){
   if(voice){try{voice.stop()}catch(e){}voice.disconnect();voice=null}
-  if(!music||!score||paused||document.hidden||!ac)return;
+  audioStatus();
+  if(!music||!score||paused||document.hidden||!ac||ac.state!=='running')return;
   if(!buffer){
     buffer=ac.createBuffer(2,score[0].length,44100);
     buffer.getChannelData(0).set(score[0]);buffer.getChannelData(1).set(score[1]);
   }
-  voice=ac.createBufferSource();voice.buffer=buffer;voice.loop=true;voice.connect(ac.destination);voice.start(0,elapsed%16);
+  voice=ac.createBufferSource();voice.buffer=buffer;voice.loop=true;voice.connect(ac.destination);
+  voice.start(0,elapsed<.13?0:elapsed%buffer.duration);
+}
+function enableMusic(){
+  if(!Audio||!music||paused||document.hidden)return;
+  try{
+    if(!ac){
+      ac=new Audio();
+      ac.onstatechange=()=>{if(ac.state!=='running'||!voice)synch();else audioStatus()};
+    }
+    if(ac.state!=='running')ac.resume().then(()=>{
+      if(!voice)synch();else audioStatus()
+    }).catch(audioStatus);
+    prepare();
+    if(!voice)synch();
+  }catch(e){audioStatus()}
 }
 function prepare(){
   if(!Audio||score||worker)return;
@@ -770,25 +838,25 @@ function prepare(){
 function toggle(){
   paused=!paused;last=0;
   state(play,paused,paused?'Play':'Pause');
-  if(ac&&music)ac.resume().catch(()=>{});
-  synch();wake()
+  if(paused)synch();else enableMusic();wake()
 }
 function replay(){
   elapsed=0;last=0;paused=false;target=view=0;scene.reset();wantsDraw=true;
   state(play,false,'Pause');
-  if(ac&&music)ac.resume().catch(()=>{});
-  synch();wake()
+  synch();enableMusic();wake()
 }
-sound.onclick=async()=>{
-  try{
-    if(!ac)ac=new Audio();
-    await ac.resume();
-    music=!music;
-    if(music&&paused)toggle();
-    if(music)prepare();synch();
-  }catch(e){music=false}
-  state(sound,music,music?'Mute music':'Play music');wake()
+sound.onclick=()=>{
+  if(music&&ac&&ac.state==='running'){music=false;synch()}
+  else{music=true;if(paused)toggle();else enableMusic()}
+  wake()
 };
+function firstGesture(e){
+  if(e.target.closest?.('button')||!music||paused)return;
+  if(!ac||ac.state!=='running')enableMusic();
+}
+for(const kind of ['pointerdown','pointerup','touchend','keydown','click']){
+  document.addEventListener(kind,firstGesture,{capture:true,passive:true});
+}
 play.onclick=toggle;$('replay').onclick=replay;
 stage.onpointerdown=e=>{
   stage.setPointerCapture(e.pointerId);
@@ -813,9 +881,14 @@ window.addEventListener('keydown',e=>{
   if(e.code==='Space'){e.preventDefault();toggle()}
   if(e.key==='r'||e.key==='R')replay()
 });
-document.addEventListener('visibilitychange',()=>{last=0;synch()});
+document.addEventListener('visibilitychange',()=>{last=0;if(document.hidden)synch();else enableMusic()});
+window.addEventListener('pageshow',e=>{if(e.persisted&&!voice)enableMusic()});
 window.addEventListener('resize',()=>{clearTimeout(timer);timer=setTimeout(resize,125)});
+let readyBy=0;
 function frame(now){
+  if(!paused&&music&&ac&&ac.state==='running'&&!score&&now<readyBy){
+    last=0;requestAnimationFrame(frame);return
+  }
   const delta=last?Math.min(.35,(now-last)/1000):0;last=now;
   if(!paused&&!document.hidden)elapsed+=delta;
   if(wantsDraw||!paused&&(now-rendered>1000/51||rendered<0)){
@@ -831,8 +904,9 @@ try{resize();scene.draw(elapsed)}catch(e){
   resize();scene.draw(elapsed);
 }
 $('fallback').hidden=true;nav.hidden=false;wake();state(play,paused,paused?'Play':'Pause');
+readyBy=performance.now()+1150;
+audioStatus();enableMusic();
 requestAnimationFrame(frame);
-if(Audio)setTimeout(prepare,200);
 })();
 </script>
 </body></html>
